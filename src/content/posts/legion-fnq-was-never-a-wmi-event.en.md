@@ -236,3 +236,114 @@ The final driver is smaller than the version with the event workaround. That is 
 Fn+Q was a key. I should have treated it as one much earlier.
 
 Thanks again to Pengbo for the original Y9000P firmware write-up. It saved me from re-deriving the EC side while I was busy looking in the wrong layer.
+
+Really?
+
+## What actually happened
+
+The F24 story did not survive a second test.
+
+I put the old input handler back, attached it to the HDA Intel PCH Headphone
+device, and instrumented it. I pressed Fn+Q again and again. The only key it
+ever logged was 272, from the mouse. Fn+Q produced no `KEY_F23` and no
+`KEY_F24`. The `Super+Shift+F24` macro from the earlier section is not on this
+machine. The handler was a wrong turn, and I deleted it.
+
+The first press after boot was the clue I had been ignoring. It was not a
+missing input event and it was not a parser bug. The EC sends `_Q13` -> GZFD
+`0xE3` for Fn+Q. The first `0xE3` after boot is swallowed if any WMI method
+call happens before it. The EC has a one-shot, and the WMI transport arms it.
+
+The old WMI logger had shown `D320289E-...` and the `911D` duplicate. The
+official `lenovo-wmi-events` driver has its own bug (Bugzilla 221908) where
+`SMARTFAN_GET` reports the logical selected mode while the EC's effective
+state has moved. But that was a second, unreliable copy. The first-press
+failure was not the official notifier. It was the EC swallowing the first GZFD
+notify because a different WMI driver had already talked to the EC.
+
+I removed every WMI method call from `legion-own`. Mode get/set went through
+the ACPI `WMAA` method, the fan curve through `WMAB`, temperatures and charge
+behaviour through `F9FT`, fan tach through `ERAX`, and package limits through
+`MSR_PKG_POWER_LIMIT`. `apply_locked` reads the EC mode and skips the EC write
+when the mode already matches, so boot and Fn+Q only write RAPL. The first
+press still failed on a cold boot.
+
+The remaining WMI caller was `ideapad_laptop`. Our module loaded at 1.23 s;
+`ideapad_laptop` loaded at 3.79 s; `ideapad_wmi` bound
+`8FC0DE0C-B4E4-43FD-B0F3-8871711C1294`; and the first GZFD `0xE3` was gone.
+`8FC0DE0C` is the Legion 5 Fn-key WMI event GUID, not DYTC. In the v7.3.2
+source it is `ideapad_wmi_context_fn_keys`. DYTC is the separate ACPI
+interface, and the ACPI driver already logs `DYTC interface is not available`.
+The old post had the right layer and the wrong device.
+
+My first fix was a blocker. `legion-own` registered a no-op WMI driver for
+`8FC0DE0C` and claimed the device before `ideapad_wmi` could bind it. The cold
+test passed. But it was load-order dependent: if `ideapad_laptop` bound first,
+the blocker could not steal the device. It was not a root fix. It also left a
+device that existed with a driver that did nothing.
+
+The clean fix was to remove `ideapad_wmi`. It is a driver inside
+`ideapad-laptop.ko`, not a separate module. Blacklisting the whole module also
+drops `ideapad_acpi`, which owns the `ideapad_wlan` rfkill. I did that once
+during testing and took the Wi-Fi down: the link died, the SSH session hung,
+and the machine had to be rebooted. `nmcli radio all on` brought the radio
+back. After that I armed a net-guard timer before every reload: reload
+`ideapad_laptop`, `nmcli radio all on`, `rfkill unblock all`, restart
+NetworkManager, all from root after 90 seconds if the session died.
+
+The clean change is what David Cemin's upstream series does: remove the WMI
+driver, keep the ACPI driver. I patched the v7.3.2 `ideapad-laptop.c` and
+removed the whole `#if IS_ENABLED(CONFIG_ACPI_WMI)` block, including
+`ideapad_wmi_probe`, `ideapad_wmi_notify`, `ideapad_wmi_ids`, and
+`ideapad_wmi_driver`, and the register/unregister calls from init and exit.
+`ideapad_acpi_driver` and the ACPI notify handler stayed.
+
+The patched module is visibly different:
+
+```text
+$ modinfo -F alias ideapad_laptop
+acpi*:VPC2004:*
+
+$ modinfo -F depends ideapad_laptop
+sparse-keymap,video
+
+$ lsmod | awk '$1 == "wmi" { print $3 }'
+4
+
+$ readlink -f /sys/bus/wmi/devices/8FC0DE0C-.../driver
+# no driver
+```
+
+`ideapad_wmi` is not a separate module, so `lsmod | grep ideapad_wmi` is
+empty before and after. The difference is the WMI alias and the `wmi`
+dependency.
+
+Then the cold boot. No insmod, no reload, no blocker:
+
+```text
+mode before: low-power, apply lines: 1
+mode after:  balanced, apply lines: 2
+legion-own: quiet ac=1 cpu=55/65
+legion-own: balanced ac=1 cpu=90/125
+RESULT: PASS
+rfkill: ideapad_wlan, ideapad_bluetooth, phy0, hci0 all unblocked
+wlp130s0: UP, 10.198.x, ping 0%
+fn_keys_driver: none
+```
+
+The first press after boot behaved like the tenth. No daemon, no udev rule, no
+polling, no input handler, no WMI blocker. The only kernel change was the
+patched `ideapad_laptop` module.
+
+David Cemin's November 2026 series removes `ideapad_wmi` upstream and replaces
+it with `lenovo-wmi-fn-keys`:
+
+- https://lore.kernel.org/all/20261121033322.974635-1-dcemin@nvidia.com/
+- https://lore.kernel.org/all/20261121033322.974635-3-dcemin@nvidia.com/
+
+The series is under review, not in v7.3.2. The local drop is the minimal
+version. The patched module is outside DKMS; a kernel update replaces it
+unless the removal is carried in the kernel tree. The GRUB fallback entry and
+the net-guard timer are safety nets, not part of the fix.
+
+The F24 section above is left as a record of the wrong turn.

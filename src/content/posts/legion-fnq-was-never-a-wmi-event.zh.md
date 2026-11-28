@@ -236,3 +236,67 @@ WMI 事件不是假的。它确实存在，确实带数据，官方驱动也确�
 Fn+Q 就是个键。我应该早点把它当键看。
 
 再次谢谢 Pengbo 那篇 Y9000P 固件排查。我在错误的一层忙的时候，它帮我省掉了重新推导 EC 侧的功夫。
+
+吗？
+
+## 实际发生了什么
+
+F24 这个故事第二次测试就没站住。
+
+我把旧的输入事件处理器放回去，挂到 HDA Intel PCH Headphone 上，并加了日志。我反复按 Fn+Q。它唯一记录到的是鼠标的 272；Fn+Q 没有 `KEY_F23`，也没有 `KEY_F24`。上面那个 `Super+Shift+F24` 宏在这台机器上不存在。处理器是一条错路，我把它删了。
+
+开机后的第一次按键才是我一直忽略的线索。不是输入事件丢了，也不是解析器有问题。Fn+Q 走 EC 的 `_Q13` -> GZFD `0xE3`。只要在它之前发生任何 WMI 方法调用，开机后的第一条 `0xE3` 就会被吞掉。EC 有一个一次性吞事件，WMI 传输层会把它武装起来。
+
+旧的 WMI 日志工具看到过 `D320289E-...` 和 `911D` 的副本。官方 `lenovo-wmi-events` 驱动本身有个缺陷（Bugzilla 221908）：`SMARTFAN_GET` 报的是逻辑上选中的模式，而 EC 的实际状态已经变了。但那只是第二份、不可靠的副本。第一次按键失败不是官方通知器丢了事件，而是另一个 WMI 驱动已经和 EC 说过话，EC 把第一条 GZFD 通知吞了。
+
+我把 `legion-own` 里所有 WMI 方法调用都删了。模式读写走 ACPI `WMAA`，风扇曲线走 `WMAB`，温度和充电行为读 `F9FT`，风扇转速读 `ERAX`，封装功耗墙写 `MSR_PKG_POWER_LIMIT`。`apply_locked` 会先读 EC 模式，模式匹配时就不写 EC，所以开机和 Fn+Q 只写 RAPL。冷启动后的第一次按键还是会丢。
+
+剩下的 WMI 调用者是 `ideapad_laptop`。我们的模块在 1.23 秒加载；`ideapad_laptop` 在 3.79 秒加载；`ideapad_wmi` 绑定了 `8FC0DE0C-B4E4-43FD-B0F3-8871711C1294`；第一条 GZFD `0xE3` 就没了。`8FC0DE0C` 是 Legion 5 的 Fn 键 WMI 事件 GUID，不是 DYTC。v7.3.2 源码里它叫 `ideapad_wmi_context_fn_keys`。DYTC 是独立的 ACPI 接口，ACPI 驱动本来就会打印 `DYTC interface is not available`。上一篇找对了层，但找错了设备。
+
+我第一版修法是占位驱动。`legion-own` 注册一个空操作的 WMI 驱动去抢 `8FC0DE0C`，在 `ideapad_wmi` 之前绑定。冷启动测试过了。但它依赖加载顺序：如果 `ideapad_laptop` 先绑定，占位驱动就抢不到设备。这不是根修，而且设备还在，只是挂了一个什么都不做的驱动。
+
+干净的修法是把 `ideapad_wmi` 删掉。它是 `ideapad-laptop.ko` 里的一个驱动，不是独立模块。把整个模块拉黑会连 `ideapad_acpi` 一起删掉，而它管着 `ideapad_wlan` 的 rfkill。测试时我真这么干过一次，Wi-Fi 直接断了：链路没了，SSH 会话挂了，机器只能重启。`nmcli radio all on` 把无线电恢复回来。之后每次重载前我都会先挂一个网络恢复定时器：重载 `ideapad_laptop`，`nmcli radio all on`，`rfkill unblock all`，重启 NetworkManager，全部以 root 在 90 秒后执行，以防会话已经死了。
+
+干净的改动就是 David Cemin 上游系列做的事：删掉 WMI 驱动，保留 ACPI 驱动。我给 v7.3.2 的 `ideapad-laptop.c` 打了补丁，删掉整个 `#if IS_ENABLED(CONFIG_ACPI_WMI)` 块，包括 `ideapad_wmi_probe`、`ideapad_wmi_notify`、`ideapad_wmi_ids` 和 `ideapad_wmi_driver`，以及初始化和退出里的注册/注销调用。`ideapad_acpi_driver` 和 ACPI 通知处理器留着。
+
+打补丁后的模块明显不一样：
+
+```text
+$ modinfo -F alias ideapad_laptop
+acpi*:VPC2004:*
+
+$ modinfo -F depends ideapad_laptop
+sparse-keymap,video
+
+$ lsmod | awk '$1 == "wmi" { print $3 }'
+4
+
+$ readlink -f /sys/bus/wmi/devices/8FC0DE0C-.../driver
+# no driver
+```
+
+`ideapad_wmi` 不是独立模块，所以 `lsmod | grep ideapad_wmi` 前后都是空的。区别在 WMI 别名和 `wmi` 依赖。
+
+然后冷启动。没有 insmod，没有重载，没有占位驱动：
+
+```text
+mode before: low-power, apply lines: 1
+mode after:  balanced, apply lines: 2
+legion-own: quiet ac=1 cpu=55/65
+legion-own: balanced ac=1 cpu=90/125
+RESULT: PASS
+rfkill: ideapad_wlan, ideapad_bluetooth, phy0, hci0 全部未锁
+wlp130s0: UP, 10.198.x, ping 0%
+fn_keys_driver: none
+```
+
+开机后的第一次按键和第十次一样。没有守护进程，没有 udev 规则，没有轮询，没有输入事件处理器，没有 WMI 占位驱动。唯一的内核改动是打过补丁的 `ideapad_laptop` 模块。
+
+David Cemin 2026 年 11 月的系列在上游去掉 `ideapad_wmi`，换成 `lenovo-wmi-fn-keys`：
+
+- https://lore.kernel.org/all/20261121033322.974635-1-dcemin@nvidia.com/
+- https://lore.kernel.org/all/20261121033322.974635-3-dcemin@nvidia.com/
+
+这个系列还在审核，不在 v7.3.2 里。本地这个是那个改动的最小版本。补丁模块不在 DKMS 里；内核升级会把它换掉，除非把删除带进内核树。GRUB 回退项和网络恢复定时器是安全网，不是修复本身。
+
+上面的 F24 一节保留，作为走错路的记录。
