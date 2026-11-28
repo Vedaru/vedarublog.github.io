@@ -1,7 +1,7 @@
 ---
 title: Fn+Q was never a WMI event
 published: 2026-11-14
-description: "The first Fn+Q press after boot changed the light but not the power limits. The fix was not in ACPI."
+description: "The first Fn+Q press after boot changed the light but not the power limits. The problem was not in ACPI."
 tags: [linux, kernel, lenovo, legion, acpi, input, reverse-engineering]
 category: Tech
 draft: false
