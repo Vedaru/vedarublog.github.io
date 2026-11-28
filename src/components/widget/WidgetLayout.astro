@@ -25,9 +25,12 @@ const className = Astro.props.class;
         <slot></slot>
     </div>
     {isCollapsed && <div class="expand-btn px-4 -mb-2">
-        <button class="btn-plain rounded-lg w-full h-9">
+        <button class="btn-plain rounded-lg w-full h-9" aria-expanded="false">
             <div class="text-[var(--primary)] flex items-center justify-center gap-2 -translate-x-2">
-                <Icon name="material-symbols:more-horiz" class="text-[1.75rem]"></Icon> {i18n(I18nKey.more, Astro.currentLocale)}
+                <Icon name="material-symbols:more-horiz" class="expand-more text-[1.75rem]"></Icon>
+                <Icon name="material-symbols:expand-less" class="expand-less text-[1.75rem] hidden"></Icon>
+                <span class="expand-label">{i18n(I18nKey.more, Astro.currentLocale)}</span>
+                <span class="collapse-label hidden">{i18n(I18nKey.collapse, Astro.currentLocale)}</span>
             </div>
         </button>
     </div>}
@@ -50,9 +53,22 @@ const className = Astro.props.class;
             const id = this.dataset.id;
             const btn = this.querySelector('.expand-btn');
             const wrapper = this.querySelector(`#${id}`)
-            btn!.addEventListener('click', () => {
-                wrapper!.classList.remove('collapsed');
-                btn!.classList.add('hidden');
+            if (!btn || !wrapper)
+                return;
+
+            const button = btn.querySelector('button');
+            const moreIcon = btn.querySelector('.expand-more');
+            const lessIcon = btn.querySelector('.expand-less');
+            const moreLabel = btn.querySelector('.expand-label');
+            const lessLabel = btn.querySelector('.collapse-label');
+
+            btn.addEventListener('click', () => {
+                const collapsed = wrapper.classList.toggle('collapsed');
+                button?.setAttribute('aria-expanded', String(!collapsed));
+                moreIcon?.classList.toggle('hidden', !collapsed);
+                lessIcon?.classList.toggle('hidden', collapsed);
+                moreLabel?.classList.toggle('hidden', !collapsed);
+                lessLabel?.classList.toggle('hidden', collapsed);
             })
         }
     }
