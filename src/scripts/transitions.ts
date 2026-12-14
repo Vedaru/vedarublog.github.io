@@ -19,6 +19,7 @@ interface Visit {
 }
 
 const HOME_CLASS = "lg:is-home";
+const STICKY_SIDEBAR_IDS = ["sidebar-sticky", "right-sidebar-sticky"];
 
 /** The committed page, not the transition-time home class state. */
 let contentIsHome = document.body.classList.contains(HOME_CLASS);
@@ -147,6 +148,60 @@ function setLayoutMoving(moving: boolean): void {
 	document.documentElement.classList.toggle("is-layout-moving", moving);
 }
 
+/**
+ * A sidebar pinned on the home page has its rendered position held at 1rem by
+ * `sticky top` plus the grid's own translate: `top = 1rem - extend` and the
+ * grid starts at `translateY(extend)`. Animating both on the same clock keeps
+ * the sum constant, but `top` is a layout property: the sticky group is
+ * repainted through a changing layout offset while the grid moves on the
+ * compositor, which can shimmer at high refresh rates.
+ *
+ * For a group that is pinned and stays pinned after the destination top is
+ * applied (home -> content), snap `top` to its destination and compensate the
+ * outgoing grid translate with a compositor transform instead. The CSS
+ * animation runs on the same clock as the grid transform, so the rendered pin
+ * is constant without a per-frame layout animation. Unpinned groups are left
+ * on the normal `top` path; they are not held against the edge.
+ */
+function prepareStickySlide(isHome: boolean): void {
+	// Only home -> content: the destination offset is higher, so a group that
+	// is pinned now is still pinned after the snap. The reverse direction can
+	// release a pinned group immediately and needs the animated `top`.
+	if (isHome) return;
+	if (document.documentElement.classList.contains("is-layout-moving")) return;
+
+	const grid = document.getElementById("main-grid");
+	if (!grid) return;
+
+	const rootStyle = getComputedStyle(document.documentElement);
+	const gridShift =
+		new DOMMatrixReadOnly(getComputedStyle(grid).transform).m42;
+	const destinationTop = Number.parseFloat(rootStyle.fontSize) || 16;
+
+	for (const id of STICKY_SIDEBAR_IDS) {
+		const element = document.getElementById(id);
+		if (!element) continue;
+		element.removeAttribute("data-sticky-slide");
+
+		const rect = element.getBoundingClientRect();
+		const top = Number.parseFloat(getComputedStyle(element).top) || 0;
+		const localTop = rect.top - gridShift;
+		// Two-sided: a bottom-clamped group can sit above the top inset, and
+		// must not be mistaken for a top-pinned one. Only the actual top
+		// clamp can be replaced by the compositor compensation.
+		const pinned = Math.abs(localTop - top) <= 2;
+		if (pinned && localTop <= destinationTop + 2) {
+			element.setAttribute("data-sticky-slide", "home-to-content");
+		}
+	}
+}
+
+function clearStickySlide(): void {
+	for (const id of STICKY_SIDEBAR_IDS) {
+		document.getElementById(id)?.removeAttribute("data-sticky-slide");
+	}
+}
+
 function showPageHeightExtend(show: boolean): void {
 	clearTimeout(heightExtendTimer);
 	const element = document.getElementById("page-height-extend");
@@ -167,6 +222,7 @@ function finishLayoutNow(): void {
 	finishLayoutCleanup?.();
 	finishLayoutCleanup = null;
 	setLayoutMoving(false);
+	clearStickySlide();
 	setNavbarHome(document.body.classList.contains(HOME_CLASS));
 	updateScrollChrome(getScrollY());
 	notifyLayoutSettled();
@@ -227,6 +283,7 @@ function setup(swup: NonNullable<Window["swup"]>): void {
 			}
 		}
 
+		if (layoutSlides) prepareStickySlide(isHome);
 		setBodyHome(isHome);
 		setLayoutMoving(layoutSlides);
 		showPageHeightExtend(true);

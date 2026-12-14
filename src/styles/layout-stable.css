@@ -12,6 +12,19 @@
 	--layout-slide-ease: cubic-bezier(0.4, 0, 0.2, 1);
 }
 
+/* Compositor-side compensation for a sidebar that is pinned on the home page
+   when a home -> content visit starts. `top` is snapped to the destination
+   (1rem) and this transform cancels the outgoing grid translate, so the
+   pinned group is not repainted through a changing layout offset. */
+@keyframes sidebar-sticky-home-to-content {
+	from {
+		transform: translateY(calc(-1 * var(--banner-height-extend, 30dvh)));
+	}
+	to {
+		transform: translateY(0);
+	}
+}
+
 /* Keep the moving content and both sidebar columns in their own paint
    containing blocks, matching the deployed smooth implementation. Without
    these, the fixed doodle layer shares the root paint surface with the moving
@@ -95,6 +108,20 @@ body.no-banner-mode #banner-wrapper {
 	#right-sidebar-sticky {
 		position: sticky;
 		top: 1rem;
+	}
+
+	/* During a home -> content slide this element's sticky `top` is static
+	   and a compositor transform cancels the outgoing grid translate. Promote
+	   only that compensated group so Chrome keeps its position on the
+	   compositor with the moving grid. Other sticky states keep the original
+	   `top` transition path. */
+	html.is-layout-moving #sidebar-sticky[data-sticky-slide="home-to-content"],
+	html.is-layout-moving
+		#right-sidebar-sticky[data-sticky-slide="home-to-content"] {
+		will-change: transform;
+		transition: none;
+		animation: sidebar-sticky-home-to-content
+			var(--layout-slide-duration) var(--layout-slide-ease) forwards;
 	}
 
 	html[data-wallpaper-mode="banner"] body.enable-banner.lg\:is-home
@@ -295,6 +322,13 @@ html[data-wallpaper-mode="none"] #main-grid {
 		grid-row: 1;
 		max-width: 17.5rem;
 		margin-bottom: 1rem;
+	}
+
+	/* The outer container is the stretched grid item; the inner sidebar is
+	   the sticky containing block. Without this it stays content-height and
+	   the right sticky group scrolls out instead of pinning with the left. */
+	.right-sidebar-container > #right-sidebar {
+		height: 100%;
 	}
 	#main-grid[data-sides="right"] .right-sidebar-container {
 		grid-column: 2;
